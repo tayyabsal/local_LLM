@@ -38,6 +38,85 @@
     overflow-x: hidden;
   }
 
+  .app {
+    display: flex;
+    width: 100%;
+    flex: 1;
+    position: relative;
+    z-index: 1;
+  }
+
+  .sidebar {
+    width: 260px;
+    background: var(--bg2);
+    border-right: 1px solid var(--border);
+    padding: 20px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .sidebar-title {
+    font-family: 'Syne', sans-serif;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: var(--text3);
+  }
+
+  .new-chat-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border2);
+    background: var(--bg3);
+    color: var(--text);
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+
+  .new-chat-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  .chat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+
+  .chat-item {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg3);
+    color: var(--text2);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+
+  .chat-item.active {
+    border-color: rgba(138,223,114,0.4);
+    color: var(--text);
+    background: rgba(138,223,114,0.1);
+  }
+
+  .chat-item-title {
+    font-size: 13px;
+    color: var(--text);
+    margin-bottom: 4px;
+    font-weight: 600;
+  }
+
+  .chat-item-meta {
+    font-size: 10px;
+    color: var(--text3);
+  }
+
   /* ── GRID NOISE BACKGROUND ── */
   body::before {
     content: '';
@@ -878,6 +957,8 @@
   .panel-btn.danger:hover { border-color: var(--red); color: var(--red); }
 
   @media (max-width: 600px) {
+    .app { flex-direction: column; }
+    .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
     .hero h1 { font-size: 28px; }
     .stats-bar { display: none; }
     .quick-chips { gap: 6px; }
@@ -891,7 +972,14 @@
 <div class="glow-top"></div>
 <div class="glow-corner"></div>
 
-<div class="shell">
+<div class="app">
+  <aside class="sidebar">
+    <div class="sidebar-title">Chats</div>
+    <button class="new-chat-btn" onclick="startNewChat()">＋ New chat</button>
+    <div class="chat-list" id="chat-list"></div>
+  </aside>
+
+  <div class="shell">
 
   <!-- Header -->
   <header>
@@ -984,6 +1072,7 @@
     </div>
   </div>
 
+  </div>
 </div>
 
 <!-- Settings Panel -->
@@ -1034,11 +1123,16 @@ let isProcessing = false;
 let pendingCount = 0;
 const pendingMessages = new Map();
 const USE_STREAM = true;
+const STORAGE_KEY = 'nust_chat_history_v1';
+const OUT_OF_DOMAIN_TEXT = "I don't have that specific information in the NUST FAQs.";
+let chats = [];
+let activeChatId = null;
 
 // ── INIT ────────────────────────────────────────────────────────────────────
 async function init() {
   await checkHealth();
   await loadModels();
+  loadChatHistory();
   setInterval(checkHealth, 15000);
 }
 
@@ -1130,6 +1224,7 @@ async function sendQuestion() {
 
   // User message
   chatArea.appendChild(createUserMsg(q));
+  addMessageToChat({ role: 'user', text: q });
 
   // Bot thinking placeholder
   const botId = 'bot-' + Date.now();
@@ -1167,6 +1262,7 @@ async function sendQuestion() {
         if (data.cached) sessionStats.cacheHits++;
         document.getElementById('stat-cache').textContent = sessionStats.cacheHits;
         replacePlaceholder(botId, data);
+        addMessageToChat({ role: 'assistant', text: data.answer, sources: data.sources || [] });
       }
     }
   } catch (err) {
@@ -1241,16 +1337,17 @@ function replacePlaceholder(id, data, errText = '', isErr = false) {
   const latency     = `<span class="meta-tag">⏱ ${data.latency_ms}ms</span>`;
   const modelTag    = `<span class="meta-tag">🤖 ${escHtml(data.model)}</span>`;
   const retriMethod = data.retrieval ? `<span class="meta-tag">🔍 ${escHtml(data.retrieval.method || 'keyword')}</span>` : '';
-  const grounded    = data.sources?.length
+  const outOfDomain = data.answer?.includes(OUT_OF_DOMAIN_TEXT);
+  const grounded    = data.sources?.length && !outOfDomain
     ? `<span class="meta-tag">🧭 grounded in ${data.sources.length} source${data.sources.length !== 1 ? 's' : ''}</span>`
     : '';
   const topConf = data.sources?.length ? (data.sources[0].confidence ?? 0) : 0;
   const confLabel = topConf >= 70 ? 'high' : topConf >= 40 ? 'medium' : 'low';
-  const confTag = data.sources?.length
+  const confTag = data.sources?.length && !outOfDomain
     ? `<span class="meta-tag">✅ confidence: ${confLabel}</span>`
     : '';
 
-  const refsHtml    = buildRefsPanel(data, uid);
+  const refsHtml    = outOfDomain ? '' : buildRefsPanel(data, uid);
   const promptHtml  = buildPromptViewer(data, uid);
 
   el.querySelector('.msg-body').innerHTML = `
@@ -1380,6 +1477,7 @@ async function streamAnswer(id, question, model) {
   if (!el) return;
   const textEl = el.querySelector('[data-stream-text]');
   const thinking = el.querySelector('.thinking');
+  const t0 = performance.now();
   let full = '';
 
   const res = await fetch(`${API}/ask/stream`, {
@@ -1422,16 +1520,20 @@ async function streamAnswer(id, question, model) {
       if (json.done) {
         stopLatencyRail(id, el);
         const sources = json.sources || [];
+        const outOfDomain = full.includes(OUT_OF_DOMAIN_TEXT);
+        const latencyMs = Math.round(performance.now() - t0);
         const data = {
           answer: full,
           sources,
           cached: false,
           model,
-          latency_ms: 0,
+          latency_ms: latencyMs,
           retrieval: { method: 'hybrid (keyword + semantic)' },
         };
-        const refsHtml = buildRefsPanel(data, id.replace('bot-', ''));
-        const metaRow = `<div class="meta-row"><span class="meta-tag">🧭 grounded in ${sources.length} source${sources.length !== 1 ? 's' : ''}</span></div>`;
+        const refsHtml = outOfDomain ? '' : buildRefsPanel(data, id.replace('bot-', ''));
+        const metaRow = outOfDomain
+          ? `<div class="meta-row"><span class="meta-tag">⚠️ out of domain</span><span class="meta-tag">⏱ ${latencyMs}ms</span></div>`
+          : `<div class="meta-row"><span class="meta-tag">🧭 grounded in ${sources.length} source${sources.length !== 1 ? 's' : ''}</span><span class="meta-tag">⏱ ${latencyMs}ms</span></div>`;
         if (textEl) {
           const wrapper = textEl.closest('.msg-body');
           if (wrapper) wrapper.innerHTML = `
@@ -1451,9 +1553,130 @@ async function streamAnswer(id, question, model) {
             });
           }
         }
+        addMessageToChat({ role: 'assistant', text: full, sources: outOfDomain ? [] : sources, outOfDomain, latency_ms: latencyMs });
       }
     }
   }
+}
+
+// ── CHAT HISTORY ──────────────────────────────────────────────────────────
+function loadChatHistory() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    chats = raw ? JSON.parse(raw) : [];
+  } catch { chats = []; }
+
+  if (!chats.length) {
+    startNewChat();
+  } else {
+    activeChatId = chats[0].id;
+    renderChatList();
+    renderConversation(getActiveChat());
+  }
+}
+
+function saveChatHistory() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(chats));
+}
+
+function startNewChat() {
+  const newChat = {
+    id: 'chat-' + Date.now(),
+    title: 'New conversation',
+    createdAt: new Date().toISOString(),
+    messages: [],
+  };
+  chats.unshift(newChat);
+  activeChatId = newChat.id;
+  saveChatHistory();
+  renderChatList();
+  renderConversation(newChat);
+}
+
+function getActiveChat() {
+  return chats.find(c => c.id === activeChatId);
+}
+
+function addMessageToChat(msg) {
+  const chat = getActiveChat();
+  if (!chat) return;
+  chat.messages.push({ ...msg, ts: Date.now() });
+  if (msg.role === 'user' && chat.title === 'New conversation') {
+    chat.title = msg.text.slice(0, 36);
+  }
+  saveChatHistory();
+  renderChatList();
+}
+
+function renderChatList() {
+  const list = document.getElementById('chat-list');
+  if (!list) return;
+  list.innerHTML = chats.map(c => `
+    <div class="chat-item ${c.id === activeChatId ? 'active' : ''}" onclick="openChat('${c.id}')">
+      <div class="chat-item-title">${escHtml(c.title)}</div>
+      <div class="chat-item-meta">${new Date(c.createdAt).toLocaleString()}</div>
+    </div>`).join('');
+}
+
+function openChat(id) {
+  activeChatId = id;
+  renderChatList();
+  const chat = getActiveChat();
+  if (chat) renderConversation(chat);
+}
+
+function renderConversation(chat) {
+  const chatArea = document.getElementById('chat-area');
+  chatArea.innerHTML = '';
+  if (!chat.messages.length) {
+    chatArea.innerHTML = `<div class="empty-state" id="empty-state">
+      <div class="empty-icon">💬</div>
+      <p>Ask a question about NUST admissions, programs, campus life, or anything else from their official FAQs.</p>
+    </div>`;
+    return;
+  }
+
+  chat.messages.forEach(m => {
+    if (m.role === 'user') {
+      chatArea.appendChild(createUserMsg(m.text));
+    } else {
+      chatArea.appendChild(createBotMsg(m));
+    }
+  });
+}
+
+function createBotMsg(m) {
+  const div = document.createElement('div');
+  div.className = 'msg';
+  const outOfDomain = m.outOfDomain || (m.text || '').includes(OUT_OF_DOMAIN_TEXT);
+  const refsHtml = outOfDomain ? '' : buildRefsPanel({ sources: m.sources || [] }, 'history-' + m.ts);
+  const timeTag = m.latency_ms ? `<span class="meta-tag">⏱ ${m.latency_ms}ms</span>` : '';
+  const metaRow = outOfDomain
+    ? `<div class="meta-row"><span class="meta-tag">⚠️ out of domain</span>${timeTag}</div>`
+    : `<div class="meta-row"><span class="meta-tag">🧭 grounded in ${(m.sources || []).length} source${(m.sources || []).length !== 1 ? 's' : ''}</span>${timeTag}</div>`;
+  div.innerHTML = `
+    <div class="msg-user">
+      <div class="msg-avatar bot-av">🎓</div>
+      <div class="msg-body">
+        <div class="msg-who">NUST AI</div>
+        <div class="msg-text">${formatAnswer(m.text || '')}</div>
+        ${metaRow}
+        ${refsHtml}
+      </div>
+    </div>`;
+
+  const refsToggle = div.querySelector('.refs-toggle');
+  const refsPanel = div.querySelector('.refs-panel');
+  if (refsToggle && refsPanel) {
+    refsToggle.addEventListener('click', () => {
+      const open = refsPanel.classList.toggle('open');
+      refsToggle.classList.toggle('open', open);
+      refsToggle.querySelector('.count').textContent =
+        open ? 'Hide references' : `${(m.sources || []).length} reference${(m.sources || []).length !== 1 ? 's' : ''} used`;
+    });
+  }
+
+  return div;
 }
 
 // ── LATENCY RAIL ───────────────────────────────────────────────────────────
@@ -1523,11 +1746,10 @@ async function refreshFaqs() {
 
 function clearConversation() {
   if (!confirm('Clear chat history?')) return;
-  const chat = document.getElementById('chat-area');
-  chat.innerHTML = `<div class="empty-state" id="empty-state">
-    <div class="empty-icon">💬</div>
-    <p>Ask a question about NUST admissions, programs, campus life, or anything else from their official FAQs.</p>
-  </div>`;
+  const chat = getActiveChat();
+  if (chat) chat.messages = [];
+  saveChatHistory();
+  renderConversation(getActiveChat() || { messages: [] });
   sessionStats = { requests: 0, cacheHits: 0 };
   document.getElementById('stat-requests').textContent = '0';
   document.getElementById('stat-cache').textContent = '0';

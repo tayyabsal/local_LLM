@@ -39,7 +39,7 @@ from pydantic import BaseModel
 FAQS_URL        = "https://nust.edu.pk/faqs/"
 FAQ_JSON_PATH   = os.getenv("FAQ_JSON_PATH", "nust_faqs.json")
 CACHE_TTL       = 3600          # 1 hour in seconds
-TOP_K           = 1            # FAQ chunks injected into prompt
+TOP_K           = 3            # FAQ chunks injected into prompt
 MAX_QUEUE_SIZE  = 50            # max concurrent pending requests
 OLLAMA_URL      = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL", "tinyllama")   # CPU-friendly default
@@ -240,12 +240,7 @@ def keyword_retrieve(query: str, faqs: list[dict], top_k: int = TOP_K) -> list[d
         for r in results:
             r["_confidence"] = min(100, round((r["_score"] / max(top, 1)) * 100))
 
-    return results if results else [{
-        **faqs[0],
-        "_score": 0, "_confidence": 0,
-        "_matched_terms": [], "_match_location": "none",
-        "_excerpt": faqs[0]["answer"][:200] + "…",
-    }]
+    return results
 
 
 async def semantic_retrieve(query: str, faqs: list[dict], top_k: int = TOP_K) -> list[dict]:
@@ -299,6 +294,8 @@ async def hybrid_retrieve(query: str, faqs: list[dict], top_k: int = TOP_K) -> l
             by_id[fid] = f
 
     items = list(by_id.values())
+    if not items:
+        return []
     kw_max = max((f.get("_score", 0) for f in items), default=0)
     sem_max = max((f.get("_sem_score", 0) for f in items), default=0)
 
@@ -323,7 +320,9 @@ async def hybrid_retrieve(query: str, faqs: list[dict], top_k: int = TOP_K) -> l
 # CACHE
 # ─────────────────────────────────────────────────────────────────────────────
 def cache_key(question: str, model: str) -> str:
-    return hashlib.md5(f"{question.lower().strip()}|{model}".encode()).hexdigest()
+    q = re.sub(r"\s+", " ", question).strip().lower()
+    m = model.replace(":latest", "").strip().lower()
+    return hashlib.md5(f"{q}|{m}".encode()).hexdigest()
 
 
 def cache_get(key: str) -> Optional[dict]:
@@ -370,12 +369,14 @@ def build_prompt(question: str, relevant_faqs: list[dict]) -> str:
         f"FAQ {i}:\nQ: {f['question']}\nA: {f['answer'][:400]}"
         for i, f in enumerate(relevant_faqs, 1)
     )
-    return f"""You are a helpful and precise assistant for NUST (National University of Sciences and Technology), Pakistan.
+    return f"""You are a strict NUST FAQ assistant. You must only answer using the provided FAQ context.
 
-Answer the user's question using ONLY the FAQ context provided below.
-- Be concise and direct (2-4 sentences max).
-- If the answer is not in the context, say: "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
-- Do NOT make up information.
+Rules:
+1) Use ONLY the context below. Do not use general knowledge.
+2) If the answer is not explicitly stated in the context, reply EXACTLY with:
+   "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
+3) If the context contains the answer, respond with the specific details from the context. Do not omit conditions, numbers, dates, or locations.
+4) Keep the response concise (2-4 sentences). No extra commentary.
 
 --- NUST FAQ CONTEXT ---
 {context}
@@ -565,6 +566,30 @@ async def ask(req: AskRequest):
 
     try:
         relevant = await hybrid_retrieve(question, state["faqs"])
+        if not relevant:
+            answer = "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
+            retrieval_info = {
+                "method": "no_match",
+                "faqs_searched": len(state["faqs"]),
+                "top_k": 0,
+                "model": model,
+                "temperature": 0.2,
+                "context_window": 1024,
+                "embed_model": EMBED_MODEL if ENABLE_SEMANTIC else None,
+            }
+            result = {
+                "answer": answer,
+                "question": question,
+                "sources": [],
+                "retrieval": retrieval_info,
+                "prompt_sent": "",
+                "cached": False,
+                "model": model,
+                "latency_ms": int((time.time() - t0) * 1000),
+            }
+            cache_set(key, question, answer, [], "", retrieval_info)
+            state["stats"]["cache_misses"] += 1
+            return result
 
         # Build rich source objects for transparency
         sources = [
@@ -585,6 +610,9 @@ async def ask(req: AskRequest):
         clean_relevant = [{k: v for k, v in f.items() if not k.startswith("_")} for f in relevant]
         prompt = build_prompt(question, clean_relevant)
         answer = await ask_ollama(prompt, model)
+        fallback = "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
+        if answer.strip().startswith(fallback):
+            sources = []
 
         method_label = "hybrid (keyword + semantic)" if (ENABLE_SEMANTIC and state["embed_ready"]) else "keyword (title boosted)"
         retrieval_info = {
@@ -621,7 +649,24 @@ async def ask_stream(req: AskRequest):
         raise HTTPException(400, "Bad request")
 
     model = req.model or OLLAMA_MODEL
+    key = cache_key(question, model)
+    cached = cache_get(key)
+    if cached:
+        async def generate_cached():
+            yield f"data: {json.dumps({'token': cached['answer']})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'sources': cached.get('sources', [])})}\n\n"
+
+        state["stats"]["cache_hits"] += 1
+        return StreamingResponse(generate_cached(), media_type="text/event-stream")
     relevant = await hybrid_retrieve(question, state["faqs"])
+    if not relevant:
+        async def generate_oob():
+            fallback = "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
+            yield f"data: {json.dumps({'token': fallback})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'sources': []})}\n\n"
+            cache_set(key, question, fallback, [])
+
+        return StreamingResponse(generate_oob(), media_type="text/event-stream")
     clean_relevant = [{k: v for k, v in f.items() if not k.startswith("_")} for f in relevant]
     prompt = build_prompt(question, clean_relevant)
 
@@ -631,6 +676,7 @@ async def ask_stream(req: AskRequest):
             full += token
             yield f"data: {json.dumps({'token': token})}\n\n"
         # Send sources at the end
+        fallback = "I don't have that specific information in the NUST FAQs. Please visit nust.edu.pk or contact admissions."
         sources = [
             {
                 "question":      f["question"],
@@ -644,8 +690,10 @@ async def ask_stream(req: AskRequest):
             }
             for f in relevant
         ]
+        if full.strip().startswith(fallback):
+            sources = []
         yield f"data: {json.dumps({'done': True, 'sources': sources})}\n\n"
-        cache_set(cache_key(question, model), question, full, sources)
+        cache_set(key, question, full, sources)
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
